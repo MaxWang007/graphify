@@ -3313,6 +3313,50 @@ def _js_receiver_shadowed(node, name: str | None, source: bytes, bindings_by_sco
     return False
 
 
+def _js_enclosing_value_shadowed(node, name: str | None, source: bytes, bindings_by_scope: dict) -> bool:
+    """True when ``name`` is a parameter or local value of a scope that
+    encloses ``node``.
+
+    A file-scope callback is walked under the file node, and a closure nested
+    inside it is registered as its own body (#3124) so its calls are not
+    dropped. That inner walk only carries the closure's own bindings, and the
+    outer walk skips the body because it is already tracked, so a name captured
+    from an enclosing function — ``function (item) { f(function () { use(item); }) }``,
+    or an arrow param one level down — was treated as free and resolved
+    corpus-wide (#5217). The parameter of the closure itself was already
+    shadowed (#4448, #2241).
+
+    The walk is the ancestor chain only, so a ``let``/``const``/``for`` binding
+    shadows references inside its block and not ones outside it (#2822), and a
+    sibling closure's parameter does not leak across (#2568). Nested function
+    declarations are not value bindings: passing that name is still a reference
+    to the local function. Module scope is left to the module shadow set, which
+    keeps a ``const cb = () => {}`` resolvable.
+    """
+    if not name:
+        return False
+    scope = node.parent
+    while scope is not None:
+        bindings = bindings_by_scope.get(scope)
+        if bindings is None:
+            bound: set[str] = set()
+            if scope.type in _JS_SCOPE_BOUNDARY:
+                bound.update(_js_local_bound_names(scope, source))
+            if scope.type in ("statement_block", "for_statement"):
+                bound.update(_js_direct_lexical_names(scope, source))
+            if scope.type in ("catch_clause", "for_in_statement"):
+                field = "parameter" if scope.type == "catch_clause" else "left"
+                pattern = scope.child_by_field_name(field)
+                if pattern is not None:
+                    _js_collect_pattern_idents(pattern, source, bound)
+            bindings = frozenset(bound)
+            bindings_by_scope[scope] = bindings
+        if name in bindings:
+            return True
+        scope = scope.parent
+    return False
+
+
 def _js_module_bound_names(root, source: bytes) -> set[str]:
     """Module-scope names rebound to NON-function data (`const X = {...}`, `let y = 5`).
 
@@ -10606,6 +10650,10 @@ def _extract_generic(
             "weight": 1.0,
         })
 
+    # Ancestor-chain value bindings for JS/TS indirect refs (#5217). One cache
+    # per file: each scope's parameter and local set is stable for the walk.
+    js_value_bindings_by_scope: dict = {}
+
     def _emit_indirect_ref(ident, scope_nid: str, enclosing_locals, context: str) -> None:
         """A function referenced BY NAME — passed as a call argument, or listed as a
         value in a dispatch table — is an indirect dependency of ``scope_nid``. Emit
@@ -10621,6 +10669,13 @@ def _extract_generic(
         ident_name = _read_text(ident, source)
         # shadowing: a param / local binding names a local value, not the module fn
         if ident_name in enclosing_locals or ident_name in ("self", "cls"):
+            return
+        # The set above is the innermost tracked body. A name captured from an
+        # enclosing function is not in it when that inner body was registered on
+        # its own (#5217); the ancestor walk supplies those bindings.
+        if (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
+                and _js_enclosing_value_shadowed(
+                    ident, ident_name, source, js_value_bindings_by_scope)):
             return
         # An import from outside the corpus binds the name for the whole module, so
         # it shadows in every scope — no unique same-named definition elsewhere in
