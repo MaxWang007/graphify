@@ -4801,6 +4801,62 @@ def _rewire_unique_stub_nodes(
         if not changed:
             break
 
+    # #5240: `use crate::X` (also `self::`, `super::`, and a sibling `mod`) targets one
+    # label-only id for the whole corpus. The sourceless stub under that id keeps a
+    # single `origin_file` — whichever file mentioned X, often another crate's nested
+    # `mod tests` — and the rewrite below then reads `crate` as that other crate.
+    # One stub per referring crate, `origin_file` taken from a file in that crate,
+    # keeps the rewrite inside the crate that wrote the `use`.
+    stub_by_id: dict[str, dict] = {}
+    for node in nodes:
+        nid = node.get("id")
+        if isinstance(nid, str) and nid and nid not in stub_by_id:
+            stub_by_id[nid] = node
+    crate_use_groups: dict[tuple[str, str], list[dict]] = {}
+    for edge in edges:
+        use_name = edge.get("_rust_use_name")
+        use_target = edge.get("target")
+        if not isinstance(use_name, str) or not use_name.isidentifier():
+            continue
+        if not isinstance(use_target, str) or not use_target:
+            continue
+        use_crate = crate_of(str(edge.get("source_file", "")))
+        if use_crate is None:
+            continue
+        crate_use_groups.setdefault((use_crate, use_target), []).append(edge)
+    for (use_crate, use_target), use_group in crate_use_groups.items():
+        existing = stub_by_id.get(use_target)
+        if existing is not None and existing.get("source_file"):
+            continue
+        origin_crate = None
+        if existing is not None:
+            origin = str(existing.get("origin_file", ""))
+            if origin.endswith(".rs"):
+                origin_crate = crate_of(origin)
+        if origin_crate == use_crate:
+            continue
+        stub_id = _make_id("crate", use_crate, use_target)
+        group_label = use_group[0].get("_rust_use_name")
+        while stub_id in stub_by_id and (
+            stub_by_id[stub_id].get("source_file")
+            or stub_by_id[stub_id].get("label") != group_label
+            or crate_of(str(stub_by_id[stub_id].get("origin_file", ""))) != use_crate
+        ):
+            stub_id = _make_id(stub_id, "use")
+        if stub_id not in stub_by_id:
+            scoped = {
+                "id": stub_id,
+                "label": use_group[0].get("_rust_use_name"),
+                "file_type": "code",
+                "source_file": "",
+                "origin_file": use_group[0].get("source_file"),
+                "_rust_use_roots": ["crate"],
+            }
+            nodes.append(scoped)
+            stub_by_id[stub_id] = scoped
+        for edge in use_group:
+            edge["target"] = stub_id
+
     def in_stub_crate(stub: dict, candidates: list[dict]) -> list[dict]:
         """Keep the candidates that live in a crate the stub's `use` names.
 

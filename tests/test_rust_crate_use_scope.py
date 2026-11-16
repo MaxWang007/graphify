@@ -227,3 +227,64 @@ def test_a_use_of_a_scanned_crate_keeps_the_binding_extracted(tmp_path):
     edges = _edges_between(result, tmp_path, "plugin", "corelib")
     assert edges
     assert {edge["confidence"] for edge in edges} == {"EXTRACTED"}
+
+
+def _labeled(result: dict, label: str, suffix: str) -> str:
+    hits = [
+        node["id"] for node in result["nodes"]
+        if node.get("label") == label and str(node.get("source_file", "")).endswith(suffix)
+    ]
+    assert len(hits) == 1, (label, suffix, hits)
+    return hits[0]
+
+
+def _apierror_targets(result: dict, source: str, relation: str) -> list[str]:
+    return [
+        edge["target"]
+        for edge in result["edges"]
+        if edge["source"] == source
+        and edge["relation"] == relation
+        and "apierror" in edge["target"]
+    ]
+
+
+def test_nested_test_mod_use_crate_does_not_bind_the_other_crates_namesake(tmp_path):
+    """#5240: two crates each define `ApiError` and `use crate::…ApiError`.
+
+    The server import sits in a nested `mod tests` and is also named by a function
+    there. That file's sourceless stub used to be the only `ApiError` stub in the
+    corpus, so `crate` in the core crate was rewritten as the server crate and the
+    core import landed on the server type.
+    """
+    result = _run(tmp_path, {
+        "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
+        "crates/core/Cargo.toml": '[package]\nname = "app-core"\n',
+        "crates/core/src/api/mod.rs": "pub enum ApiError { Network }\npub trait ServerApi {}\n",
+        "crates/core/src/client/calls.rs": "use crate::api::ApiError;\n",
+        "crates/server/Cargo.toml": '[package]\nname = "app-server"\n',
+        "crates/server/src/error.rs": "pub enum ApiError { NotFound }\n",
+        "crates/server/src/auth/dpop.rs": (
+            "pub fn check() {}\n\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "  use crate::error::ApiError;\n\n"
+            "  fn t() -> Option<ApiError> { None }\n"
+            "}\n"
+        ),
+    }, manifests=False)
+    core_error = _labeled(result, "ApiError", "crates/core/src/api/mod.rs")
+    server_error = _labeled(result, "ApiError", "crates/server/src/error.rs")
+    calls = _labeled(result, "calls.rs", "crates/core/src/client/calls.rs")
+    dpop = _labeled(result, "dpop.rs", "crates/server/src/auth/dpop.rs")
+    test_fn = _labeled(result, "t()", "crates/server/src/auth/dpop.rs")
+
+    assert _apierror_targets(result, calls, "imports_from") == [core_error]
+    assert _apierror_targets(result, dpop, "imports_from") == [server_error]
+    assert _apierror_targets(result, test_fn, "references") == [server_error]
+    core_imports = [
+        edge for edge in result["edges"]
+        if edge["source"] == calls and edge["relation"] == "imports_from"
+    ]
+    assert [(edge["source_location"], edge["confidence"]) for edge in core_imports] == [
+        ("L1", "EXTRACTED")
+    ]
